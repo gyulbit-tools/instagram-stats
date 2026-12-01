@@ -12,21 +12,23 @@ API 오류는 모두 실패다. 오류 문구만으로는 미지원 지표와 �
 조회수가 실패해도 성공한 행은 내고 그 칸만 빈칸으로 두며 끝에 오류 줄과 종료 1이다.
 
 토큰 값은 어디에도 출력하지 않는다. 정상 출력, 오류 문구, 경고, 인자 오류는 mask()를 거치고, 요청 URL 원문은 오류에 넣지 않는다.
-토큰을 붙인 요청은 https://graph.facebook.com/ 로만 보내고 리다이렉트는 따라가지 않는다.
+토큰은 인증 헤더로만 https://graph.facebook.com/ 에 보내고 리다이렉트는 따라가지 않는다.
 응답 본문의 NaN, Infinity, 1e999는 표준 JSON이 아니라 형식 오류다(--json 출력은 표준 JSON만 낸다).
 
 지표 응답의 꼴 검사(이 도구가 확인하는 범위): data가 목록이 아니면 형식 오류(종료 1), 빈 목록이면 요청 지표 모두 모름(빈칸).
 같은 요청 지표가 data에 두 번 이상 오면 그 지표만 빈칸과 경고 한 줄(account, insights, top, --breakdown 공통).
 --breakdown follow_type은 dimension_keys가 ["follow_type"]인 묶음의 분류만 받고(없거나 null이거나 다르면 경고하고 그 묶음은 받지 않음),
 기본 지표 views, reach의 합계와 분류는 정수(불리언 제외)일 때만 받는다(정수가 아니면 그 칸만 빈칸과 경고, 0은 유효).
-그 밖의 지표와 일반 account, insights 값의 형식은 검사하지 않는다. 경고는 종료 코드를 바꾸지 않는다.
+그 밖의 지표와 일반 account, insights 값의 형식은 검사하지 않는다. top의 조회수는 음이 아닌 정수여야 한다.
+경고는 종료 코드를 바꾸지 않는다.
 계정 기간 합계(account, account --breakdown)는 total_value.value만 합계로 받는다. 합계 값이 없고(total_value 키 없음, {}, null 포함)
-일별 값만 오면(하나든 여럿이든) 합계는 빈칸과 경고 한 줄이다. 표는 터미널 표시 너비로 칸을 맞춘다(한글은 두 칸). 게시물 insights와 top은 단일 lifetime 값(values가 하나)도 받는다.
+일별 값만 오면(하나든 여럿이든) 합계는 빈칸과 경고 한 줄이다. 표는 터미널 표시 너비로 칸을 맞춘다(한글은 두 칸). 게시물 insights와 top은 lifetime 또는 period를 생략한 응답의 단일 값(values가 하나)도 받는다.
 막는 범위는 요청 실패, 필드와 목록 누락, 위에서 검사하는 구조(follow_type 차원 키, 같은 지표 되풀이, views/reach 정수)까지다.
 실제 Graph API가 보내지 않는 그 밖의 엉터리 응답 꼴은 범위 밖이다.
 """
 import argparse
 import datetime as dt
+import http.client
 import json
 import math
 import os
@@ -122,16 +124,21 @@ def remember_saved_tokens(path=None):
         pass
 
 
-_TOKEN_LIKE = re.compile(r"(?<![A-Za-z0-9])(?:EAA|IGAA)[A-Za-z0-9_\-]{8,}")
+_TOKEN_LIKE = re.compile(r"(?:EAA|IGAA)[A-Za-z0-9_-]{8,}")
 
 
 def mask(text):
     """문자열에서 access_token 파라미터 값, 토큰 꼴(EAA..., IGAA...), 알려진 토큰 값을 가린다."""
     s = str(text)
-    for v in _SECRETS:
-        s = s.replace(v, "***")
-    s = re.sub(r"(access_token=)[^&\s\"']+", r"\1***", s)
-    s = re.sub(r"(access_token%3D)[^&\s\"'%]+", r"\1***", s, flags=re.I)
+    variants = set()
+    for value in _SECRETS:
+        variants.add(value)
+        for encoded in (urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)):
+            variants.add(encoded)
+            variants.add(re.sub(r"%[0-9A-F]{2}", lambda match: match[0].lower(), encoded))
+    for value in sorted(variants, key=len, reverse=True):
+        s = s.replace(value, "***")
+    s = re.sub(r"(access_token(?:=|%3D))[^&\s\"']+", r"\1***", s, flags=re.I)
     s = _TOKEN_LIKE.sub("***", s)
     return s
 
@@ -152,10 +159,17 @@ def mask_deep(v):
 class ApiError(Exception):
     """API 요청 하나의 실패를 한 줄 문구로 바꾼 것. status는 HTTP 상태코드, code는 Graph 오류 코드(없으면 None)."""
 
-    def __init__(self, text, status=None, code=None):
+    def __init__(self, text, status=None, code=None, connection=False):
         super().__init__(mask(text))
         self.status = status
         self.code = code
+        self.connection = connection
+
+
+def top_request_failure(error, consecutive_connection_failures):
+    failures = consecutive_connection_failures + 1 if error.connection else 0
+    stop = error.status == 429 or error.code in (4, 17, 32, 613, 80002) or failures >= 2
+    return stop, failures
 
 
 def _short(text, n=200):
@@ -180,15 +194,22 @@ def _graph_error(body):
     if not isinstance(msg, str):
         msg = str(msg)
     code = err.get("code")
+    subcode = err.get("error_subcode")
     if code is not None:
-        msg = "%s (code %s%s)" % (msg, code, ", subcode %s" % err["error_subcode"] if err.get("error_subcode") else "")
+        msg = "%s (code %s%s)" % (msg, code, ", subcode %s" % subcode if subcode else "")
     if code == 190:
-        msg += " - " + TOKEN_EXPIRED_MSG
+        if subcode == 463:
+            guidance = TOKEN_EXPIRED_MSG
+        elif subcode == 460:
+            guidance = "비밀번호가 변경됐어요. 다시 인증하고 set_token.ps1로 새 토큰을 저장해요"
+        else:
+            guidance = "다시 인증하고 그래프 API 탐색기에서 새 토큰을 받아 set_token.ps1로 저장해요"
+        msg += " - " + guidance
     return msg, code
 
 
 def _strip_url(text, url):
-    """오류 문구에서 요청 URL 원문을 뺀다(쿼리에 토큰이 들어 있을 수 있다)."""
+    """오류 문구에서 원본 요청 URL을 빼고 반환한다."""
     s = str(text).replace(url, "<요청 URL>")
     base = url.split("?", 1)[0]
     if base:
@@ -211,19 +232,28 @@ def _finite_float(text):
     return v
 
 
-def http_get(url):
+def http_get(url, token=None):
     """GET 하나. 본문 dict를 돌려주고, 어느 단계의 실패든 ApiError로 바꿔 올린다.
     ApiError는 except 블록 밖에서 올린다. 안에서 올리면 토큰이 든 URL을 가진 원래 예외가 __context__에 남는다."""
     if not next_page_ok(url):
         raise ApiError("오류 설정: https://graph.facebook.com/ 이 아닌 주소라 요청하지 않아요")
+    # Header validation exceptions can contain an escaped copy of the credential.
+    if token is not None and re.search(r"[\x00-\x1f\x7f]", token):
+        raise ApiError("오류 설정: 인증 헤더에 허용되지 않는 문자가 있어요. 토큰 파일을 다시 준비해요")
     failure = None
     raw = None
     try:
-        with urlopen(url, timeout=TIMEOUT) as resp:
+        if token is None:
+            request = url
+        else:
+            remember_secret(token)
+            request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+        with urlopen(request, timeout=TIMEOUT) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
         try:
-            body = e.read().decode("utf-8", "replace")
+            with e:
+                body = e.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             body = ""
         msg, code = _graph_error(body)
@@ -233,7 +263,8 @@ def http_get(url):
         failure = ("오류 %s: %s" % (e.code, text), e.code, code)
     except Exception as e:  # noqa: BLE001  시간 초과, 연결 끊김 등
         text = _strip_url(" ".join(str(e).split()), url)
-        failure = ("오류 %s: %s" % (type(e).__name__, text), None, None)
+        connection = isinstance(e, (OSError, http.client.IncompleteRead))
+        failure = ("오류 %s: %s" % (type(e).__name__, text), None, None, connection)
     if failure:
         raise ApiError(*failure)
     body = None
@@ -248,13 +279,14 @@ def http_get(url):
         raise ApiError("오류 응답 꼴: 본문이 dict가 아님(%s)" % type(body).__name__)
     if "error" in body:  # 200인데 오류 본문이 오는 경우
         msg, code = _graph_error(json.dumps(body))
-        raise ApiError("오류 200: %s" % _strip_url(msg, url), 200, code)
+        text = " ".join(_strip_url(msg, url).split())
+        raise ApiError("오류 200: %s" % text, 200, code)
     return body
 
 
 def api(path, token, **params):
-    params["access_token"] = token
-    return http_get("%s/%s?%s" % (API_BASE, path.lstrip("/"), urllib.parse.urlencode(params)))
+    url = "%s/%s?%s" % (API_BASE, path.lstrip("/"), urllib.parse.urlencode(params))
+    return http_get(url, token)
 
 
 def call(fn, what, errors):
@@ -283,21 +315,34 @@ def parse_time(s):
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
-def load_token(path=None, out=None):
+def load_token(path=None, out=None, *, verify=False):
     """token.json을 읽는다. 실패 문구는 out(기본 표준 출력)에 한 줄 내고 종료 1."""
     path = path or TOKEN_PATH
+    prefix = "verify-config " if verify else ""
     if not os.path.exists(path):
-        die(TOKEN_MISSING_MSG, out)
+        die(prefix + TOKEN_MISSING_MSG, out)
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
     except Exception as e:  # noqa: BLE001
-        die("token.json을 읽지 못했어요(%s), set_token.ps1로 다시 저장해요" % type(e).__name__, out)
+        die(prefix + "token.json을 읽지 못했어요(%s), set_token.ps1로 다시 저장해요" % type(e).__name__, out)
     tok = (data or {}).get("access_token") if isinstance(data, dict) else None
     if not isinstance(tok, str) or not tok.strip():
-        die("token.json에 access_token이 없어요(비어 있거나 문자열이 아니어도 같아요), set_token.ps1로 다시 저장해요", out)
+        die(prefix + "token.json에 access_token이 없어요(비어 있거나 문자열이 아니어도 같아요), set_token.ps1로 다시 저장해요", out)
     remember_token_fields(data)
     return data
+
+
+def token_permission_notice(path):
+    if os.name != "posix":
+        return None
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return None
+    if mode & 0o044:
+        return "경고: token.json을 다른 사용자가 읽을 수 있어요. 파일 권한을 0600으로 제한해요."
+    return None
 
 
 def expiry_notice(data, now=None):
@@ -336,29 +381,42 @@ def resolve_ig_id(data, token, warn):
     page = str(page)
     if not _is_id(page):
         raise ApiError("오류 설정: token.json의 page_id가 숫자가 아니에요, set_token.ps1로 다시 저장해요")
-    body = api(page, token, fields="name,instagram_business_account")
+    recovery = ("set_token.ps1로 다시 설정하거나 장기 사용자 토큰으로 연결 ID를 확인해 "
+                "token.json에 ig_user_id를 추가해요")
+    try:
+        body = api(page, token, fields="name,instagram_business_account")
+    except ApiError as e:
+        if e.status in (200, 400, 403) and e.code in (10, 100, 200):
+            raise ApiError("%s, %s" % (e, recovery), e.status, e.code) from None
+        raise
     iba = body.get("instagram_business_account")
     got = iba.get("id") if isinstance(iba, dict) else None
     if not _is_id(str(got) if got is not None else None):
-        raise ApiError("오류 응답 꼴: 페이지 %s에 instagram_business_account 없음, 페이지와 IG 계정 연결을 확인해요" % page)
+        raise ApiError("오류 응답 꼴: 페이지 %s에 instagram_business_account 없음, 페이지와 IG 계정 연결을 확인해요. %s" % (page, recovery))
     return str(got)
 
 
 # ---- 출력 ----
 
+# Estimate two cells for emoji-style symbols and common emoji joined with U+200D.
+_EMOJI_SYMBOL = r"[\u2194-\u21ff\u2300-\u23ff\u25aa-\u27bf\u2934-\u2935\u2b00-\u2bff]"
+_EMOJI_COMPONENT = rf"(?:[\U0001f300-\U0001faff]\ufe0f?|{_EMOJI_SYMBOL}\ufe0f)[\U0001f3fb-\U0001f3ff]?"
+_TABLE_EMOJI = re.compile(rf"{_EMOJI_COMPONENT}(?:\u200d{_EMOJI_COMPONENT})+|{_EMOJI_SYMBOL}\ufe0f")
+
+
 def display_width(text):
-    """터미널 표시 너비. 한글 등 동아시아 넓은 글자(W, F)는 두 칸, 결합 문자는 0칸, 나머지는 한 칸.
+    """터미널 표시 너비. 한글 등 동아시아 넓은 글자는 두 칸, 결합 표시와 폭 없는 문자 형식은 0칸.
     len()으로 세면 한글 머리글 밑 칸이 어긋나 빈 칸 옆 값이 다른 머리글 밑에 보인다."""
     total = 0
-    for ch in text:
-        if unicodedata.combining(ch):
+    for ch in _TABLE_EMOJI.sub("  ", text):
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf") or "\U0001f3fb" <= ch <= "\U0001f3ff":
             continue
         total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
     return total
 
 
 def print_table(headers, rows):
-    cells = [[("" if c is None else mask(c)) for c in r] for r in rows]  # 응답에서 받은 값이라 가린다
+    cells = [[("" if c is None else " ".join(mask(c).replace("\t", " ").splitlines())) for c in r] for r in rows]
     widths = [display_width(h) for h in headers]
     for r in cells:
         for i, c in enumerate(r):
@@ -380,10 +438,11 @@ def emit(headers, rows, as_json):
 
 
 def kst_date(ts):
-    """API timestamp(예: 2026-11-20T03:04:05+0000)를 한국 날짜로. 못 읽으면 원문 앞 10자."""
+    """API timestamp(Z 또는 숫자 오프셋)를 한국 날짜로. 못 읽으면 원문 앞 10자."""
     if not isinstance(ts, str):
         return None
-    s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
+    # Python 3.10의 fromisoformat은 Z 접미사와 콜론 없는 오프셋을 받지 않는다.
+    s = ts[:-1] + "+00:00" if ts.endswith("Z") else re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts)
     try:
         return dt.datetime.fromisoformat(s).astimezone(KST).date().isoformat()
     except ValueError:
@@ -414,19 +473,38 @@ def metric_set(m):
 # ---- 요청 묶음 ----
 
 def next_page_ok(url):
-    """토큰이 쿼리에 들어 있는 요청은 https://graph.facebook.com/ 로만 보낸다(paging.next도 같다)."""
+    """요청 대상이 고정 HTTPS Graph 호스트인지 검사한다."""
     return isinstance(url, str) and url.startswith(API_HOST)
 
 
+def media_cursor(url, path):
+    """현재 계정의 미디어 경로에서 단일 after 커서만 읽는다."""
+    if not next_page_ok(url):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        after = urllib.parse.parse_qs(parts.query, keep_blank_values=True).get("after", [])
+    except ValueError:
+        return None
+    if (parts.scheme, parts.netloc, parts.path) != ("https", "graph.facebook.com", "/" + API_VERSION + "/" + path):
+        return None
+    if parts.fragment or len(after) != 1 or not after[0].strip():
+        return None
+    return after[0]
+
+
 def list_media(token, ig, count, errors):
-    """최근 게시물 count개. 첫 쪽 실패는 ApiError(주 요청), 다음 쪽 실패는 errors에 남기고 받은 것까지 돌려준다.
-    같은 다음 쪽 주소의 되풀이, 중복 id, MAX_PAGES 초과는 errors에 남기고 받은 고유 게시물까지만 돌려준다."""
+    """최근 게시물 count개. 첫 쪽 실패는 ApiError, 다음 쪽 실패는 errors에 남기고 확보한 행을 돌려준다.
+    후속 요청은 현재 계정의 경로, 필드와 인증에 검증한 커서만 더한다."""
     limit = min(count, 50)
-    body = api("%s/media" % ig, token, fields=MEDIA_FIELDS, limit=limit)
+    path = "%s/media" % ig
+    body = api(path, token, fields=MEDIA_FIELDS, limit=limit)
     items = []
     seen_ids = set()
-    seen_next = set()
+    seen_cursors = set()
     pages = 0
+    stop_requests = False
+    consecutive_connection_failures = 0
     while True:
         pages += 1
         data = body.get("data")
@@ -435,35 +513,46 @@ def list_media(token, ig, count, errors):
                 raise ApiError("오류 응답 꼴: 게시물 목록에 data 목록이 없음")
             errors.append("오류 응답 꼴: data 목록이 없음 (게시물 목록 다음 쪽, 그 뒤 게시물 빠짐)")
             break
-        for i, it in enumerate(data):
-            if not (isinstance(it, dict) and isinstance(it.get("id"), (str, int)) and it.get("id")):
-                errors.append("오류 응답 꼴: id 없는 항목 빠짐 (게시물 목록 #%d)" % (len(items) + i))
-            elif it["id"] in seen_ids:
-                errors.append("오류 응답 꼴: 같은 id %s가 되풀이돼 빠짐 (게시물 목록)" % it["id"])
+        for i, item in enumerate(data, 1):
+            raw_id = item.get("id") if isinstance(item, dict) else None
+            identifier = str(raw_id) if type(raw_id) is int else raw_id
+            if not _is_id(identifier):
+                errors.append("오류 응답 꼴: 잘못된 id 항목 빠짐 (게시물 목록 %d쪽 #%d)" % (pages, i))
+            elif identifier in seen_ids:
+                errors.append("오류 응답 꼴: 같은 id %s가 되풀이돼 빠짐 (게시물 목록)" % identifier)
             else:
-                seen_ids.add(it["id"])
-                items.append(it)
-        if len(items) >= count:
+                seen_ids.add(identifier)
+                items.append(dict(item, id=identifier))
+                if len(items) == count:
+                    return items, stop_requests, consecutive_connection_failures
+        if "paging" not in body:
             break
-        paging = body.get("paging")
-        nxt = paging.get("next") if isinstance(paging, dict) else None
-        if not nxt:
+        paging = body["paging"]
+        if not isinstance(paging, dict):
+            errors.append("오류 응답 꼴: paging이 객체가 아님 (게시물 목록, 그 뒤 게시물 빠짐)")
+            break
+        nxt = paging.get("next")
+        if nxt is None:
             break
         remember_secret_from_url(nxt)
-        if not next_page_ok(nxt):
-            errors.append("오류 응답 꼴: 다음 쪽 주소가 Graph 호스트가 아니라 따라가지 않음 (게시물 목록, 그 뒤 게시물 빠짐)")
+        after = media_cursor(nxt, path)
+        if after is None:
+            errors.append("오류 응답 꼴: 현재 계정의 유효한 다음 쪽 주소가 아니라 따라가지 않음 (게시물 목록, 그 뒤 게시물 빠짐)")
             break
-        if nxt in seen_next:
-            errors.append("오류 응답 꼴: 같은 다음 쪽 주소가 되풀이돼 멈춤 (게시물 목록, 그 뒤 게시물 빠짐)")
+        if after in seen_cursors:
+            errors.append("오류 응답 꼴: 같은 다음 쪽 커서가 되풀이돼 멈춤 (게시물 목록, 그 뒤 게시물 빠짐)")
             break
         if pages >= MAX_PAGES:
-            errors.append("오류 응답 꼴: 쪽이 %d개를 넘어 멈춤 (게시물 목록, 그 뒤 게시물 빠짐)" % MAX_PAGES)
+            errors.append("오류: 게시물 목록 로컬 상한 %d쪽에 도달 (그 뒤 게시물 빠짐)" % MAX_PAGES)
             break
-        seen_next.add(nxt)
-        body, err = call(lambda: http_get(nxt), "게시물 목록 다음 쪽, 그 뒤 게시물 빠짐", errors)
-        if err:
+        seen_cursors.add(after)
+        try:
+            body = api(path, token, fields=MEDIA_FIELDS, limit=limit, after=after)
+        except ApiError as e:
+            errors.append("%s (게시물 목록 다음 쪽, 그 뒤 게시물 빠짐)" % e)
+            stop_requests, consecutive_connection_failures = top_request_failure(e, consecutive_connection_failures)
             break
-    return items[:count]
+    return items, stop_requests, consecutive_connection_failures
 
 
 def remember_secret_from_url(url):
@@ -482,8 +571,9 @@ def remember_secret_from_url(url):
 
 
 def metric_value(entry):
-    """게시물 insights와 top이 쓰는 값. total_value.value, 없으면 values가 한 개일 때 그 값(lifetime 지표). 계정 기간 합계는 period_total_value.
-    일별 값이 여럿이고 합계(total_value)가 없으면 첫날 값을 기간 값으로 오해하지 않게 None(모름)."""
+    """게시물 누적 지표. 명시된 기간은 lifetime이어야 하며, 합계가 없으면 단일 values 항목을 쓴다."""
+    if entry.get("period") not in (None, "lifetime"):
+        return None
     tv = entry.get("total_value")
     if isinstance(tv, dict) and "value" in tv:
         return tv["value"]
@@ -491,6 +581,15 @@ def metric_value(entry):
     if isinstance(vals, list) and len(vals) == 1 and isinstance(vals[0], dict):
         return vals[0].get("value")
     return None
+
+
+def account_period_matches(entry, period, what, metric, warn):
+    actual = entry.get("period")
+    if period is None or actual is None or actual == period:
+        return True
+    warn("경고: %s 지표 %s의 응답 기간(%s)이 요청 기간(%s)과 달라 빈칸으로 둬요" % (
+        what, metric, _short(actual), period))
+    return False
 
 
 def period_total_value(entry):
@@ -529,12 +628,13 @@ def fetch_insights(path, token, metrics, what, warn, period_total=False, **param
     """지표를 한 번에 묻는다. {지표: 값 또는 None(모름)}. 요청 실패(400 포함)는 ApiError로 올리고, 미지원 지표를 빼거나
     지표마다 다시 묻지 않는다(오류 문구만으로 미지원과 기간, 권한 오류를 가를 수 없다).
     data 목록 검사와 같은 지표가 여러 번 오는 경우는 index_metrics가 맡는다. 값 자체의 형식은 검사하지 않는다.
-    period_total=True(계정 기간 합계)면 total_value.value만 값으로 인정하고, 없으면 일별 값이 하나여도 빈칸과 경고다.
-    False(게시물 insights, top)는 단일 lifetime 값(values가 하나)도 받는다."""
+    period_total=True(계정 기간 합계)면 기간이 일치하는 total_value.value만 인정한다.
+    기간이 명시적으로 다르거나 합계 없이 일별 값만 오면 빈칸과 경고다.
+    False(게시물 insights, top)는 단일 lifetime 값 또는 기간이 명시되지 않은 단일 값도 받는다."""
     entries = index_metrics(api(path, token, metric=",".join(metrics), **params), metrics, what, warn)
     got = {}
     for m, e in entries.items():
-        if e is None:
+        if e is None or (period_total and not account_period_matches(e, params.get("period"), what, m, warn)):
             got[m] = None
             continue
         vals = e.get("values")
@@ -587,23 +687,23 @@ def breakdown_values(entry, dim, what, warn):
 
 
 def count_or_none(value, label, warn):
-    """집계 값 하나. 없거나 null이면 None(모름), 정수면 그대로(0 포함), 그 밖의 형(불리언은 정수의 하위형이라 따로 뺀다,
-    문자열, 소수, 객체, 목록)은 집계 수가 아니라서 경고하고 None. 경고에는 값 대신 형 이름만 넣는다."""
-    if value is None or type(value) is int:
+    """알려진 횟수 지표는 음이 아닌 정수(0 포함)만 받는다. 누락·null은 모름이고 그 밖의 값은 경고한다."""
+    if value is None or (type(value) is int and value >= 0):
         return value
-    warn("경고: %s의 값이 정수가 아니라(%s) 빈칸으로 둬요" % (label, type(value).__name__))
+    warn("경고: %s의 값이 음이 아닌 정수가 아니라(%s) 빈칸으로 둬요" % (label, type(value).__name__))
     return None
 
 
 def fetch_breakdown(path, token, metrics, dim, what, warn, **params):
     """breakdown=dim으로 지표를 한 번에 묻는다. {지표: (합계, {dimension 값: 값})}. 실패와 data 꼴, 같은 지표가 여러 번 오는
     경우는 fetch_insights와 같다(index_metrics. 요청 실패는 ApiError, 지표를 빼거나 다시 묻지 않음, data가 빈 목록이면 모두 모름).
-    값 형식은 확인한 지표(BREAKDOWN_METRICS[dim])의 합계와 분류에만 정수 검사를 한다.
+    요청과 다른 기간이 명시되면 해당 지표의 합계와 분류를 모두 비운다.
+    값 형식은 확인한 지표(BREAKDOWN_METRICS[dim])의 합계와 분류에만 음이 아닌 정수 검사를 한다.
     --metrics로 준 다른 지표는 값 형식을 확인하지 못해서 그대로 낸다."""
     entries = index_metrics(api(path, token, metric=",".join(metrics), breakdown=dim, **params), metrics, what, warn)
     out = {}
     for m, e in entries.items():
-        if e is None:
+        if e is None or not account_period_matches(e, params.get("period"), what, m, warn):
             out[m] = (None, {})
             continue
         vals = e.get("values")
@@ -643,12 +743,14 @@ MEDIA_HEADERS = ["id", "종류", "올린 날(한국)", "캡션", "좋아요", "�
 
 
 def cmd_media(args):
-    items = list_media(args.token, args.ig, args.limit, args.errors)
+    items, _, _ = list_media(args.token, args.ig, args.limit, args.errors)
     emit(MEDIA_HEADERS, [media_row(m) for m in items], args.json)
 
 
 def cmd_insights(args):
     m = api(args.media, args.token, fields="id,media_type,media_product_type,timestamp")
+    if m.get("media_product_type") == "AD":
+        raise ApiError("오류: 광고 게시물 지표는 지원 범위 밖이에요.")
     kind = metric_set(m)
     vals = fetch_insights("%s/insights" % args.media, args.token, MEDIA_METRICS[kind],
                           "게시물 %s" % args.media, args.warn)
@@ -658,17 +760,27 @@ def cmd_insights(args):
 
 
 def cmd_top(args):
-    items = list_media(args.token, args.ig, args.limit, args.errors)
+    items, stop_requests, consecutive_connection_failures = list_media(args.token, args.ig, args.limit, args.errors)
     rows = []
-    for m in items:
-        r, err = call(lambda: fetch_insights("%s/insights" % m["id"], args.token, ["views"],
-                                             "게시물 %s" % m["id"], args.warn),
-                      "게시물 %s 조회수, 빈칸" % m["id"], args.errors)
-        views = None if err else r.get("views")
-        if views is not None and (isinstance(views, bool) or not isinstance(views, (int, float))):
-            args.errors.append("오류 응답 꼴: 조회수가 숫자가 아님, 빈칸 (게시물 %s 조회수)" % m["id"])
+    for index, m in enumerate(items):
+        vid = m["id"]
+        views = None
+        if not stop_requests:
+            try:
+                values = fetch_insights("%s/insights" % vid, args.token, ["views"], "게시물 %s" % vid, args.warn)
+                views = values.get("views")
+                consecutive_connection_failures = 0
+            except ApiError as e:
+                stop_requests, consecutive_connection_failures = top_request_failure(e, consecutive_connection_failures)
+                if stop_requests:
+                    args.errors.append("%s (호출 한도 또는 연속 연결 실패, 게시물 %d개 조회수 빈칸)" % (e, len(items) - index))
+                else:
+                    args.errors.append("%s (게시물 %s 조회수, 빈칸)" % (e, vid))
+        if views is not None and (type(views) is not int or views < 0):
+            args.errors.append("오류 응답 꼴: 조회수가 음이 아닌 정수가 아님, 빈칸 (게시물 %s 조회수)" % vid)
             views = None
-        rows.append(media_row(m)[:4] + [views] + media_row(m)[4:])
+        row = media_row(m)
+        rows.append(row[:4] + [views] + row[4:])
     rows.sort(key=lambda r: (r[4] is None, -(r[4] or 0)))
     emit(MEDIA_HEADERS[:4] + ["조회수"] + MEDIA_HEADERS[4:], rows, args.json)
 
@@ -680,18 +792,31 @@ def day_start_ts(d):
 def cmd_account(args):
     dim = getattr(args, "breakdown", None)
     window = dict(period="day", metric_type="total_value",
-                  since=day_start_ts(args.since), until=day_start_ts(args.until + dt.timedelta(days=1)))
+                  since=day_start_ts(args.since), until=day_start_ts(args.until + dt.timedelta(days=1)) - 1)
+    metrics = args.metrics
+    if metrics is None:
+        metrics = BREAKDOWN_METRICS[dim] if dim else ACCOUNT_METRICS
     if dim:
-        metrics = args.metrics.split(",") if args.metrics else BREAKDOWN_METRICS[dim]
         vals = fetch_breakdown("%s/insights" % args.ig, args.token, metrics, dim, "계정", args.warn, **window)
         if not args.json:
             print("기간 %s ~ %s (한국 날짜, 합계, %s별)" % (args.since.isoformat(), args.until.isoformat(), dim))
-        emit(["지표", "합계"] + [label for _, label in FOLLOW_TYPES],
-             [[k, total] + [parts.get(key) for key, _ in FOLLOW_TYPES] for k, (total, parts) in vals.items()],
-             args.json)
+        follow_metric = "follows_and_unfollows"
+        # The shared JSON keys are used by existing consumers.
+        follow_changes = vals.pop(follow_metric, None) if not args.json else None
+        if follow_changes is None or vals:
+            emit(["지표", "합계"] + [label for _, label in FOLLOW_TYPES],
+                 [[k, total] + [parts.get(key) for key, _ in FOLLOW_TYPES] for k, (total, parts) in vals.items()],
+                 args.json)
+        if follow_changes is not None:
+            total, parts = follow_changes
+            print_table(["지표", "합계", "신규 팔로우", "팔로우 해제 또는 계정 이탈", "모름"],
+                        [[follow_metric, total] + [parts.get(key) for key, _ in FOLLOW_TYPES]])
         return
-    metrics = args.metrics.split(",") if args.metrics else ACCOUNT_METRICS
     vals = fetch_insights("%s/insights" % args.ig, args.token, metrics, "계정", args.warn, period_total=True, **window)
+    for metric, value in vals.items():
+        if metric in BREAKDOWN_METRICS["follow_type"] and type(value) in (int, float) and value < 0:
+            args.warn("경고: 계정 지표 %s 합계가 음수라 빈칸으로 둬요" % metric)
+            vals[metric] = None
     if not args.json:
         print("기간 %s ~ %s (한국 날짜, 합계)" % (args.since.isoformat(), args.until.isoformat()))
     emit(["지표", "값"], [[k, v] for k, v in vals.items()], args.json)
@@ -718,7 +843,8 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    p = _Parser(description="Instagram 프로페셔널 계정 통계(읽기 전용, Facebook Graph API)")
+    p = _Parser(description="Instagram 프로페셔널 계정 통계(읽기 전용, Facebook Graph API)",
+                epilog="페이지 토큰은 연결된 ig_user_id와 함께 저장해요. 기존 설정 복구는 README를 참고해요.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp):
@@ -727,28 +853,42 @@ def main(argv=None):
 
     sp = common(sub.add_parser("me", help="계정 이름, 팔로워 수, 게시물 수"))
     sp.add_argument("--name-only", action="store_true", help="계정 이름만(set_token.ps1 확인용, --json이면 JSON 문자열, 이름이 없으면 오류)")
-    sp = common(sub.add_parser("media", help="최근 게시물 목록"))
-    sp.add_argument("--limit", type=int, default=25, help="몇 개(기본 25)")
+    sp = common(sub.add_parser("media", help="최근 게시물 목록",
+                               description="캡션은 토큰 모양 문구를 가리고 줄바꿈과 연속 공백을 공백 하나로 정리한 뒤 앞 30자를 표와 JSON에 미리보기로 표시해요."))
+    sp.add_argument("--limit", type=int, default=25, help="몇 개(기본 25, 목록 최대 100쪽)")
     sp = common(sub.add_parser("insights", help="게시물 하나의 지표"))
     sp.add_argument("--media", required=True, type=media_id, help="게시물 id(숫자)")
-    sp = common(sub.add_parser("top", help="최근 N개를 조회수순"))
-    sp.add_argument("--limit", type=int, default=20, help="최근 몇 개를 볼지(기본 20)")
-    sp = common(sub.add_parser("account", help="기간 계정 지표(합계)"))
+    sp = common(sub.add_parser("top", help="최근 N개를 자연 조회수순",
+                               description="Instagram 자연 조회수(views)로 순위를 매겨요. 홍보·Facebook 교차 게시 조회는 제외해요. "
+                                           "호출 한도나 연속 연결 실패 뒤에는 이후 조회수를 빈칸으로 둬요."))
+    sp.add_argument("--limit", type=int, default=20, help="최근 몇 개를 볼지(기본 20, 목록 최대 100쪽)")
+    sp = common(sub.add_parser("account", help="기간 계정 지표(합계)",
+                               description="응답에 다른 기간이 명시됐거나 조회수·도달 합계가 음수면 빈칸으로 둬요."))
     sp.add_argument("--since", help="시작일 YYYY-MM-DD(기본 until-27일)")
-    sp.add_argument("--until", help="종료일 YYYY-MM-DD(기본 한국 날짜로 어제)")
-    sp.add_argument("--metrics", help="쉼표로 지표 직접 지정(기본: %s)" % ",".join(ACCOUNT_METRICS))
+    sp.add_argument("--until", help="종료일 YYYY-MM-DD(한국 시각 23:59:59까지, 기본 어제)")
+    sp.add_argument("--metrics", help="쉼표로 지표 직접 지정. 공백을 넣을 때 PowerShell 예: --metrics 'views, reach'. "
+                    "이름 앞뒤 공백은 무시하고 빈 이름은 오류로 처리해요. 기본: %s" % ", ".join(ACCOUNT_METRICS))
     sp.add_argument("--breakdown", choices=sorted(BREAKDOWN_METRICS),
-                    help="팔로워, 비팔로워, 모름별로 나눠 보기(기본 지표: %s)" % ",".join(BREAKDOWN_METRICS["follow_type"]))
+                    help="views와 reach는 팔로워, 비팔로워, 모름; follows_and_unfollows는 신규 팔로우와 팔로우 해제 또는 계정 이탈(기본 지표: %s)" % ",".join(BREAKDOWN_METRICS["follow_type"]))
 
     args = p.parse_args(argv)
-    out = sys.stderr if getattr(args, "json", False) else sys.stdout  # --json이면 오류, 경고는 모두 표준 오류
+    verify = getattr(args, "name_only", False)
+    out = sys.stderr if getattr(args, "json", False) or verify else sys.stdout  # JSON과 이름 전용 출력의 진단은 표준 오류
     if getattr(args, "limit", 1) < 1:
         die("--limit은 1 이상이에요", out)
     if args.cmd == "account":
+        if args.metrics is not None:
+            args.metrics = [name.strip() for name in args.metrics.split(",")]
+            if "" in args.metrics:
+                print("오류: --metrics에 쉼표로 구분한 지표 이름을 하나 이상 입력해요. 빈 이름은 사용할 수 없어요.",
+                      file=sys.stderr)
+                sys.exit(2)
         try:
-            until = dt.date.fromisoformat(args.until) if args.until else dt.datetime.now(KST).date() - dt.timedelta(days=1)
-            since = dt.date.fromisoformat(args.since) if args.since else until - dt.timedelta(days=27)
-            until + dt.timedelta(days=1)  # cmd_account가 쓰는 종료일 다음 날이 지원 범위 안인지 API 호출 전에 확인한다
+            until = dt.date.fromisoformat(args.until) if args.until is not None else dt.datetime.now(KST).date() - dt.timedelta(days=1)
+            since = dt.date.fromisoformat(args.since) if args.since is not None else until - dt.timedelta(days=27)
+            if args.since not in (None, since.isoformat()) or args.until not in (None, until.isoformat()):
+                raise ValueError("YYYY-MM-DD")
+            until + dt.timedelta(days=1)  # cmd_account가 종료일의 마지막 초를 계산할 수 있는지 확인한다
         except (ValueError, OverflowError):
             die("날짜는 YYYY-MM-DD로, 0001~9999년 안에서 줘요(기본 시작일은 종료일 27일 전)", out)
         if since > until:
@@ -757,7 +897,10 @@ def main(argv=None):
 
     args.warn = lambda msg: print(mask(msg), file=out)
     args.errors = []
-    data = load_token(out=out)
+    data = load_token(out=out, verify=verify)
+    permission_note = token_permission_notice(TOKEN_PATH)
+    if permission_note:
+        args.warn(permission_note)
     note = expiry_notice(data)
     if note:
         args.warn(note)  # 자동 연장은 하지 않는다(앱 시크릿 없이 FB 장기 토큰을 연장할 수 없다)
@@ -770,7 +913,16 @@ def main(argv=None):
         args.ig = None if args.cmd == "insights" else resolve_ig_id(data, args.token, args.warn)
         fn(args)
     except ApiError as e:
-        print(mask(e), file=out)
+        prefix = ""
+        if verify:
+            # The helper translates only these prefixes and never shows the provider diagnostic.
+            if e.connection:
+                prefix = "verify-connection "
+            elif e.code == 190 or e.status == 401:
+                prefix = "verify-token "
+            elif e.code in (10, 200) or e.status == 403:
+                prefix = "verify-permissions "
+        print(prefix + mask(e), file=out)
         sys.exit(1)
     except Exception as e:  # noqa: BLE001  예상 밖 예외도 traceback 대신 가린 한 줄로(예외 문구에 토큰이 담길 수 있다)
         print(mask("오류 %s: %s" % (type(e).__name__, e)), file=out)
