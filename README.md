@@ -95,6 +95,7 @@ python ig_stats.py me --json | ConvertFrom-Json
 - For options that take one value, repeating the same option uses only the last value. This includes repeating `--metrics` with an empty value before a valid one. Earlier values must pass argument parsing.
 - If a token expires after `top` has fetched the media list, it can retry the expired token for remaining posts, leaving their view counts blank and exiting with status 1.
 - Table width is estimated. Terminals that render joined emoji as separate glyphs or use different cell widths can still show misaligned columns.
+- Do not run `set_token.ps1` in two windows at once. The later run can clean up the earlier run's temporary folder, so the earlier update may fail. The saved `token.json` is left unchanged; run it again after the other one finishes.
 
 
 ## Offline tests
