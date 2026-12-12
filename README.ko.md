@@ -112,4 +112,4 @@ PowerShell 실행 정책이 도우미 스크립트를 차단하면 도우미 실
 MIT 라이선스입니다. [LICENSE](LICENSE)를 참고하세요.
 
 광고 미디어(`AD`) 지표는 지원 범위 밖입니다.
-인스타그램: [@gyulbit.music](https://www.instagram.com/gyulbit.music/)
+인스타그램: [@gyulbit.music](https://www.instagram.com/gyulbit.music/) · X: [@gyulbit_music](https://x.com/gyulbit_music) · 유튜브: [@gyulbit_music](https://www.youtube.com/@gyulbit_music)
