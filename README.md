@@ -88,7 +88,7 @@ python ig_stats.py me --json | ConvertFrom-Json
 
 - Time-based media pagination links are not followed; a request can stop after the first page and exit with an error.
 - If the token validation subprocess hangs, token setup waits indefinitely and its temporary credential copy remains until the process exits.
-- On POSIX systems with a permissive umask, offline test fixtures can trigger permission warnings and make assertions fail. The Windows error 1176 test does not currently inject failure into the active replacement call.
+- The Windows error 1176 test does not currently inject failure into the active replacement call.
 - Token renewal diagnostics name the Windows helper; for manual setup on other systems, follow the manual setup instructions above.
 
 - The token helper removes abandoned `stage-*` directories that match its staging names, including their contents. Keep backups outside those directories.

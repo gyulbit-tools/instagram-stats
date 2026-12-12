@@ -134,6 +134,8 @@ class Base(unittest.TestCase):
         d = {k: v for k, v in d.items() if v is not ...}  # ...은 필드를 빼라는 뜻
         with open(self.token_path, "w", encoding="utf-8") as f:
             json.dump(d, f)
+        # 느슨한 umask(022)에서도 권한 경고가 시험 출력에 섞이지 않게 한다. 권한 경고 자체는 TestTokenPermissionsR4가 본다.
+        os.chmod(self.token_path, 0o600)
 
     def run_main(self, argv, routes):
         """routes가 None이면 ig.urlopen을 바꾸지 않는다(진짜 urllib 경로를 태우는 시험용)."""
@@ -1406,10 +1408,6 @@ class TestBreakdown(Base):
         self.assertNotIn("follower_count", ig.ACCOUNT_METRICS)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestPublicDraftRepairs(Base):
     def test_bearer_is_not_in_request_url(self):
         seen = []
@@ -1908,3 +1906,7 @@ class R9CrossStage(Base):
             (is_path("/insights"), lambda u: TimeoutError("timeout"))])
         self.assertEqual((code, len(json.loads(out))), (1, 2))
         self.assertEqual(len([p for p, q in net.calls if p.endswith("/insights")]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
