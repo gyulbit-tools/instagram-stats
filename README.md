@@ -111,3 +111,4 @@ The tests simulate Graph API responses. The token setup tests require Windows Po
 MIT license. See [LICENSE](LICENSE).
 
 Advertising media (`AD`) insights are outside the supported range.
+Instagram: [@gyulbit.music](https://www.instagram.com/gyulbit.music/)
